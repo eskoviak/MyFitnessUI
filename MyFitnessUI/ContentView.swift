@@ -305,10 +305,26 @@ final class PlannerViewModel: ObservableObject {
 
 struct ContentView: View {
     @StateObject private var vm = PlannerViewModel()
+    @StateObject private var entryVM = WorkoutEntryViewModel()
     @State private var showSettings = false
     private let codePresets = ["C1,D1,E1", "A1,B1", "C2,D2,E2", "A2,B2", "C3,D3,E3", "A3,B3"]
 
     var body: some View {
+        TabView {
+            plannerTab
+                .tabItem {
+                    Label("Plan Workout", systemImage: "calendar.badge.plus")
+                }
+            WorkoutEntryView(vm: entryVM)
+                .tabItem {
+                    Label("Log Workout", systemImage: "square.and.pencil")
+                }
+        }
+        .frame(minWidth: 960, minHeight: 620)
+        .sheet(isPresented: $showSettings) { settingsSheet }
+    }
+
+    private var plannerTab: some View {
         VStack(spacing: 0) {
             headerBar
             Divider()
@@ -327,8 +343,6 @@ struct ContentView: View {
             Divider()
             footerBar
         }
-        .frame(minWidth: 960, minHeight: 620)
-        .sheet(isPresented: $showSettings) { settingsSheet }
     }
 
     private var headerBar: some View {
@@ -526,6 +540,495 @@ struct ContentView: View {
         }
         .padding(20)
         .frame(width: 480)
+    }
+}
+
+// MARK: - Log Workout (Post-Workout Entry)
+
+struct EditableSet: Identifiable, Equatable {
+    let id = UUID()
+    var order: String
+    var exerciseId: Int
+    var equipmentId: Int
+    var cadence: String
+    var weights: String
+    var weightUnit: String
+    var notes: String
+}
+
+struct EditableWorkout: Equatable {
+    var date: String = ""
+    var duration: String = "00:00:00"
+    var activeEnergy: Int = 0
+    var totalEnergy: Int = 0
+    var location: String = ""
+    var keywordsText: String = ""
+    var notes: String = ""
+    var sets: [EditableSet] = []
+}
+
+@MainActor
+final class WorkoutEntryViewModel: ObservableObject {
+    @AppStorage("repoPath") var repoPath: String = "/Users/edmundlskoviak/local-repos/MyFitness"
+
+    @Published var availableFiles: [URL] = []
+    @Published var selectedFileURL: URL?
+    @Published var workout = EditableWorkout()
+    @Published var statusMessage: String = "Ready"
+    @Published var errorMessage: String?
+    @Published var hasUnsavedChanges: Bool = false
+
+    private var rawDocument: [String: Any] = [:]
+    private var isLoadingFile = false
+
+    private var documentsDir: URL {
+        URL(fileURLWithPath: repoPath).appendingPathComponent("Documents", isDirectory: true)
+    }
+
+    init() {
+        refreshFileList(autoSelectLatest: true)
+    }
+
+    func refreshFileList(autoSelectLatest: Bool = false) {
+        errorMessage = nil
+        do {
+            let contents = try FileManager.default.contentsOfDirectory(
+                at: documentsDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )
+            let jsonFiles = contents
+                .filter { $0.pathExtension.lowercased() == "json" }
+                .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            availableFiles = jsonFiles
+
+            if autoSelectLatest || selectedFileURL == nil || !jsonFiles.contains(selectedFileURL!) {
+                selectedFileURL = jsonFiles.first
+                if selectedFileURL != nil {
+                    loadSelectedFile()
+                } else {
+                    workout = EditableWorkout()
+                    rawDocument = [:]
+                    statusMessage = "No JSON files found in Documents/"
+                }
+            } else {
+                statusMessage = "Found \(jsonFiles.count) JSON files"
+            }
+        } catch {
+            availableFiles = []
+            errorMessage = "Could not list Documents folder: \(error.localizedDescription)"
+        }
+    }
+
+    func loadSelectedFile() {
+        guard let url = selectedFileURL else { return }
+        errorMessage = nil
+        isLoadingFile = true
+        defer { isLoadingFile = false }
+
+        do {
+            let data = try Data(contentsOf: url)
+            guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                errorMessage = "\(url.lastPathComponent) is not a JSON object."
+                return
+            }
+            rawDocument = dict
+
+            let keywords = (dict["keywords"] as? [String]) ?? []
+            let workoutObj = (dict["workout"] as? [String: Any]) ?? [:]
+            let rawSets = (workoutObj["sets"] as? [[String: Any]]) ?? []
+
+            let parsedSets: [EditableSet] = rawSets.enumerated().map { idx, item in
+                let defaultOrder = orderLabel(for: idx)
+                let order = (item["order"] as? String) ?? defaultOrder
+                let exId = (item["exercise_id"] as? NSNumber)?.intValue ?? 0
+                let eqId = (item["equipment_id"] as? NSNumber)?.intValue ?? 0
+                let cadence = (item["cadence"] as? String) ?? ""
+                let weights = (item["weights"] as? String) ?? ""
+                let unit = (item["weight_unit"] as? String) ?? "lbs"
+                let notes = (item["notes"] as? String) ?? ""
+                return EditableSet(
+                    order: order,
+                    exerciseId: exId,
+                    equipmentId: eqId,
+                    cadence: cadence,
+                    weights: weights,
+                    weightUnit: unit.isEmpty ? "lbs" : unit,
+                    notes: notes
+                )
+            }
+
+            workout = EditableWorkout(
+                date: (dict["date"] as? String) ?? "",
+                duration: (dict["duration"] as? String) ?? "00:00:00",
+                activeEnergy: (dict["active_energy"] as? NSNumber)?.intValue ?? 0,
+                totalEnergy: (dict["total_energy"] as? NSNumber)?.intValue ?? 0,
+                location: (dict["location"] as? String) ?? "",
+                keywordsText: keywords.joined(separator: ", "),
+                notes: (dict["notes"] as? String) ?? "",
+                sets: parsedSets
+            )
+            hasUnsavedChanges = false
+            statusMessage = "Loaded \(url.lastPathComponent) (\(parsedSets.count) sets)"
+        } catch {
+            errorMessage = "Failed to load \(url.lastPathComponent): \(error.localizedDescription)"
+        }
+    }
+
+    func markDirty() {
+        if !isLoadingFile {
+            hasUnsavedChanges = true
+        }
+    }
+
+    func addSet() {
+        let nextOrder = orderLabel(for: workout.sets.count)
+        workout.sets.append(
+            EditableSet(
+                order: nextOrder,
+                exerciseId: 0,
+                equipmentId: 0,
+                cadence: "",
+                weights: "",
+                weightUnit: "lbs",
+                notes: ""
+            )
+        )
+        reletterOrders()
+        hasUnsavedChanges = true
+    }
+
+    func deleteSet(id: UUID) {
+        workout.sets.removeAll { $0.id == id }
+        reletterOrders()
+        hasUnsavedChanges = true
+    }
+
+    func moveSet(id: UUID, direction: Int) {
+        guard let idx = workout.sets.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + direction
+        guard target >= 0 && target < workout.sets.count else { return }
+        workout.sets.swapAt(idx, target)
+        reletterOrders()
+        hasUnsavedChanges = true
+    }
+
+    func saveJSON() {
+        guard let url = selectedFileURL else { return }
+        errorMessage = nil
+        reletterOrders()
+
+        var doc = rawDocument
+        doc["date"] = workout.date.trimmingCharacters(in: .whitespacesAndNewlines)
+        doc["duration"] = workout.duration.trimmingCharacters(in: .whitespacesAndNewlines)
+        doc["active_energy"] = workout.activeEnergy
+        doc["total_energy"] = workout.totalEnergy
+        doc["location"] = workout.location.trimmingCharacters(in: .whitespacesAndNewlines)
+        doc["keywords"] = workout.keywordsText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        doc["notes"] = workout.notes
+
+        var workoutObj = (doc["workout"] as? [String: Any]) ?? [:]
+        workoutObj["sets"] = workout.sets.map { s in
+            [
+                "order": s.order,
+                "exercise_id": s.exerciseId,
+                "equipment_id": s.equipmentId,
+                "cadence": s.cadence,
+                "weights": s.weights,
+                "weight_unit": s.weightUnit,
+                "notes": s.notes
+            ] as [String: Any]
+        }
+        doc["workout"] = workoutObj
+
+        do {
+            let data = try JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted])
+            try data.write(to: url, options: .atomic)
+            rawDocument = doc
+            hasUnsavedChanges = false
+            statusMessage = "Saved \(url.lastPathComponent)"
+        } catch {
+            errorMessage = "Failed to save \(url.lastPathComponent): \(error.localizedDescription)"
+        }
+    }
+
+    private func reletterOrders() {
+        for idx in workout.sets.indices {
+            workout.sets[idx].order = orderLabel(for: idx)
+        }
+    }
+
+    private func orderLabel(for index: Int) -> String {
+        if index < 26, let scalar = UnicodeScalar(97 + index) {
+            return String(scalar)
+        }
+        return "s\(index + 1)"
+    }
+}
+
+struct WorkoutEntryView: View {
+    @ObservedObject var vm: WorkoutEntryViewModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            entryToolbar
+            Divider()
+            if let err = vm.errorMessage {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+                    Text(err).font(.caption).textSelection(.enabled)
+                    Spacer()
+                    Button("Dismiss") { vm.errorMessage = nil }.buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.12))
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerSection
+                    setsSection
+                }
+                .padding(16)
+            }
+            Divider()
+            entryFooter
+        }
+        .onChange(of: vm.workout) { _, _ in
+            vm.markDirty()
+        }
+    }
+
+    private var entryToolbar: some View {
+        HStack(spacing: 12) {
+            Picker("Workout JSON", selection: $vm.selectedFileURL) {
+                if vm.availableFiles.isEmpty {
+                    Text("No JSON files").tag(URL?.none)
+                }
+                ForEach(vm.availableFiles, id: \.self) { url in
+                    Text(url.lastPathComponent).tag(URL?.some(url))
+                }
+            }
+            .frame(maxWidth: 320)
+            .onChange(of: vm.selectedFileURL) { _, _ in
+                vm.loadSelectedFile()
+            }
+
+            Button {
+                vm.refreshFileList(autoSelectLatest: false)
+            } label: {
+                Label("Refresh List", systemImage: "arrow.clockwise")
+            }
+
+            Button("Reload File") {
+                vm.loadSelectedFile()
+            }
+            .disabled(vm.selectedFileURL == nil)
+
+            Spacer()
+
+            if vm.hasUnsavedChanges {
+                Text("Unsaved Changes")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.18))
+                    .foregroundStyle(.orange)
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(14)
+        .background(.bar)
+    }
+
+    private var headerSection: some View {
+        GroupBox("Workout Header") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    labeledField("Date (YYYY-MM-DDTHH:MM)", width: 200) {
+                        TextField("2026-12-14T08:00", text: $vm.workout.date)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    labeledField("Duration (HH:MM:SS)", width: 140) {
+                        TextField("00:45:00", text: $vm.workout.duration)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    labeledField("Location") {
+                        TextField("Location", text: $vm.workout.location)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    labeledField("Active Energy (kcal)", width: 140) {
+                        TextField("0", value: $vm.workout.activeEnergy, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    labeledField("Total Energy (kcal)", width: 140) {
+                        TextField("0", value: $vm.workout.totalEnergy, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    labeledField("Keywords (comma-separated)") {
+                        TextField("C1, D1, E1", text: $vm.workout.keywordsText)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+
+                labeledField("Notes") {
+                    TextField("Workout notes...", text: $vm.workout.notes, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(2...4)
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private var setsSection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Sets (\(vm.workout.sets.count))")
+                        .font(.headline)
+                    Spacer()
+                    Button {
+                        vm.addSet()
+                    } label: {
+                        Label("Add Set", systemImage: "plus")
+                    }
+                }
+                .padding(.bottom, 4)
+
+                if vm.workout.sets.isEmpty {
+                    Text("No sets in this workout. Click \"Add Set\" to add one.")
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 12)
+                } else {
+                    HStack(spacing: 8) {
+                        Text("#").frame(width: 24, alignment: .center)
+                        Text("EX").frame(width: 65, alignment: .leading)
+                        Text("EQ").frame(width: 65, alignment: .leading)
+                        Text("Cadence").frame(width: 100, alignment: .leading)
+                        Text("Weights").frame(width: 140, alignment: .leading)
+                        Text("Unit").frame(width: 78, alignment: .leading)
+                        Text("Notes").frame(maxWidth: .infinity, alignment: .leading)
+                        Spacer().frame(width: 82)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                    Divider()
+
+                    ForEach(Array(vm.workout.sets.enumerated()), id: \.element.id) { idx, _ in
+                        setRow(index: idx)
+                        if idx < vm.workout.sets.count - 1 {
+                            Divider()
+                        }
+                    }
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private func setRow(index: Int) -> some View {
+        let setID = vm.workout.sets[index].id
+        return HStack(spacing: 8) {
+            Text(vm.workout.sets[index].order)
+                .font(.system(.body, design: .monospaced).weight(.semibold))
+                .frame(width: 24, alignment: .center)
+
+            TextField("EX", value: $vm.workout.sets[index].exerciseId, format: .number)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 65)
+
+            TextField("EQ", value: $vm.workout.sets[index].equipmentId, format: .number)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 65)
+
+            TextField("Cadence", text: $vm.workout.sets[index].cadence)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 100)
+
+            TextField("Weights", text: $vm.workout.sets[index].weights)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 140)
+
+            Picker("Unit", selection: $vm.workout.sets[index].weightUnit) {
+                Text("lbs").tag("lbs")
+                Text("kgs").tag("kgs")
+            }
+            .labelsHidden()
+            .frame(width: 78)
+
+            TextField("Notes", text: $vm.workout.sets[index].notes)
+                .textFieldStyle(.roundedBorder)
+
+            HStack(spacing: 4) {
+                Button {
+                    vm.moveSet(id: setID, direction: -1)
+                } label: {
+                    Image(systemName: "arrow.up")
+                }
+                .buttonStyle(.borderless)
+                .disabled(index == 0)
+
+                Button {
+                    vm.moveSet(id: setID, direction: 1)
+                } label: {
+                    Image(systemName: "arrow.down")
+                }
+                .buttonStyle(.borderless)
+                .disabled(index == vm.workout.sets.count - 1)
+
+                Button(role: .destructive) {
+                    vm.deleteSet(id: setID)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+            }
+            .frame(width: 82, alignment: .trailing)
+        }
+    }
+
+    private func labeledField<Content: View>(_ title: String, width: CGFloat? = nil, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            content()
+        }
+        .frame(width: width, alignment: .leading)
+    }
+
+    private var entryFooter: some View {
+        HStack(spacing: 12) {
+            Text(vm.statusMessage)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            if let url = vm.selectedFileURL {
+                Button("Reveal JSON") {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+            }
+
+            Button {
+                vm.saveJSON()
+            } label: {
+                Label("Save JSON", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(vm.selectedFileURL == nil)
+        }
+        .padding(12)
+        .background(.bar)
     }
 }
 
