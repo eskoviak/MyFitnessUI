@@ -261,12 +261,17 @@ final class PlannerViewModel: ObservableObject {
 
 struct ContentView: View {
     @Binding var activeSection: AppSection
+    @Binding var showPlanSheet: Bool
     @StateObject private var vm = PlannerViewModel()
     @StateObject private var entryVM = WorkoutEntryViewModel()
     @State private var showSettings = false
 
-    init(activeSection: Binding<AppSection> = .constant(.plan)) {
+    init(
+        activeSection: Binding<AppSection> = .constant(.plan),
+        showPlanSheet: Binding<Bool> = .constant(false)
+    ) {
         _activeSection = activeSection
+        _showPlanSheet = showPlanSheet
     }
 
     var body: some View {
@@ -280,13 +285,12 @@ struct ContentView: View {
         }
         .navigationTitle("MyFitness")
         .frame(minWidth: 960, minHeight: 620)
+        .sheet(isPresented: $showPlanSheet) { planSheet }
         .sheet(isPresented: $showSettings) { settingsSheet }
     }
 
     private var plannerTab: some View {
         VStack(spacing: 0) {
-            headerBar
-            Divider()
             if let err = vm.errorMessage {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
@@ -304,72 +308,82 @@ struct ContentView: View {
         }
     }
 
-    private var headerBar: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Picker("Location", selection: $vm.selectedLocationID) {
-                    ForEach(vm.locations) { loc in
-                        Text("\(loc.label) (\(loc.equipment_count))").tag(loc.id)
+    private var planSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Plan Workout")
+                .font(.title2.weight(.semibold))
+
+            Form {
+                HStack(spacing: 8) {
+                    Picker("Location", selection: $vm.selectedLocationID) {
+                        ForEach(vm.locations) { loc in
+                            Text("\(loc.label) (\(loc.equipment_count))").tag(loc.id)
+                        }
                     }
+                    Button {
+                        Task { await vm.loadLocations() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .help("Refresh Locations")
+                    .disabled(vm.isLoading)
                 }
-                .frame(maxWidth: 360)
 
                 DatePicker("Date", selection: $vm.workoutDate, displayedComponents: .date)
-                    .labelsHidden()
-                    .frame(width: 120)
 
-                TextField("Codes (e.g. C1,D1,E1)", text: $vm.codesText)
+                TextField("Cycle Codes (e.g. C1,D1,E1)", text: $vm.codesText)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 150)
 
-                TextField("Global Cadence (opt, e.g. 4x10)", text: $vm.globalCadence)
+                TextField("Global Cadence (optional, e.g. 4x10)", text: $vm.globalCadence)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 185)
+            }
+            .formStyle(.grouped)
 
-                Button {
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) {
+                    showPlanSheet = false
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button("Plan It!") {
+                    showPlanSheet = false
                     Task { await vm.loadProposal() }
-                } label: {
-                    Label("Plan Workout", systemImage: "wand.and.stars")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(vm.isLoading)
-
-                Spacer()
-
-                Button {
-                    showSettings = true
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .help("Configure Repo Path & MongoDB URI")
-            }
-
-            HStack(spacing: 6) {
-                Spacer()
-                Button("Refresh Locations") {
-                    Task { await vm.loadLocations() }
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
-                .disabled(vm.isLoading)
+                .keyboardShortcut(.defaultAction)
+                .disabled(vm.isLoading || vm.codesText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
-        .padding(14)
-        .background(.bar)
+        .padding(20)
+        .frame(width: 480)
     }
 
     private var workoutList: some View {
         Group {
             if vm.rows.isEmpty {
-                ContentUnavailableView(
-                    "No Workout Planned Yet",
-                    systemImage: "dumbbell",
-                    description: Text("Pick a location, cycle codes, and click Plan Workout.")
-                )
+                ContentUnavailableView {
+                    Label("No Workout Planned Yet", systemImage: "dumbbell")
+                } description: {
+                    Text("Use Workout → Plan... (⌘P) to choose a location and cycle codes.")
+                } actions: {
+                    Button {
+                        showPlanSheet = true
+                    } label: {
+                        Label("Plan Workout...", systemImage: "wand.and.stars")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(vm.isLoading)
+                }
             } else {
                 List {
                     ForEach($vm.rows) { $row in
                         HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "line.3.horizontal")
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 5)
+                                .help("Drag to reorder")
+
                             Toggle("", isOn: $row.included)
                                 .labelsHidden()
                                 .padding(.top, 4)
@@ -398,7 +412,7 @@ struct ContentView: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
-                            .frame(minWidth: 260, alignment: .leading)
+                            .frame(minWidth: 240, alignment: .leading)
 
                             Spacer()
 
@@ -416,13 +430,13 @@ struct ContentView: View {
                                     }
                                 }
                                 .labelsHidden()
-                                .frame(width: 250)
+                                .frame(width: 240)
                             } else {
                                 let mfg = row.eq_manufacturer.isEmpty ? "" : " (\(row.eq_manufacturer))"
                                 Text("EQ \(row.equipment_id) — \(row.equipment_name)\(mfg)")
                                     .font(.subheadline)
                                     .foregroundStyle(row.equipment_id == 0 ? .orange : .secondary)
-                                    .frame(width: 250, alignment: .leading)
+                                    .frame(width: 240, alignment: .leading)
                             }
 
                             VStack(alignment: .trailing, spacing: 4) {
@@ -456,10 +470,26 @@ struct ContentView: View {
                                 }
                             }
                         }
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(Color(nsColor: .controlBackgroundColor))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
                         .opacity(row.included ? 1.0 : 0.45)
-                        .padding(.vertical, 4)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 5, leading: 14, bottom: 5, trailing: 14))
+                    }
+                    .onMove { indices, newOffset in
+                        vm.rows.move(fromOffsets: indices, toOffset: newOffset)
                     }
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
         }
     }
@@ -485,6 +515,14 @@ struct ContentView: View {
                     NSWorkspace.shared.open(pdfURL)
                 }
             }
+
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .buttonStyle(.borderless)
+            .help("Configure Repo Path, Rules YAML & MongoDB URI")
 
             Button {
                 Task { await vm.exportWorkoutAndPDF() }
