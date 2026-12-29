@@ -3,75 +3,13 @@ import Combine
 import Foundation
 import SwiftUI
 
-// MARK: - Models
-
-struct LocationOption: Identifiable, Hashable, Decodable {
-    let id: String
-    let name: String
-    let label: String
-    let equipment_count: Int
-}
-
-struct EquipmentAlternative: Identifiable, Hashable, Decodable {
-    var id: Int { equipment_id }
-    let equipment_id: Int
-    let equipment_name: String
-    let eq_manufacturer: String
-    let weight_unit: String
-    let per_side: Bool
-    let cadence: String
-    let weights: String
-    let last_notes: String
-    let note: String
-
-    var displayLabel: String {
-        let mfg = eq_manufacturer.isEmpty ? "" : " (\(eq_manufacturer))"
-        return "EQ \(equipment_id) — \(equipment_name)\(mfg)"
-    }
-}
-
-struct PlanRow: Identifiable, Decodable {
-    var id: Int { exercise_id }
-    let exercise_id: Int
-    let code: String
-    let name: String
-    var equipment_id: Int
-    var equipment_name: String
-    var eq_manufacturer: String
-    var weight_unit: String
-    var per_side: Bool
-    var cadence: String
-    var weights: String
-    var last_notes: String
-    var note: String
-    let status: String
-    let alternatives: [EquipmentAlternative]
-    var included: Bool = true
-
-    enum CodingKeys: String, CodingKey {
-        case exercise_id, code, name, equipment_id, equipment_name, eq_manufacturer
-        case weight_unit, per_side, cadence, weights, last_notes, note, status, alternatives
-    }
-}
-
-struct PlanResponse: Decodable {
-    struct LocInfo: Decodable {
-        let id: String
-        let label: String
-    }
-    let location: LocInfo
-    let codes: [String]
-    let parquet_rows: Int
-    let parquet_max_date: String
-    let rows: [PlanRow]
-}
-
 // MARK: - ViewModel
 
 @MainActor
 final class PlannerViewModel: ObservableObject {
     @AppStorage("repoPath") var repoPath: String = "/Users/edmundlskoviak/local-repos/MyFitness"
     @AppStorage("mongoURI") var mongoURI: String = ""
+    @AppStorage("rulesPath") var rulesPath: String = ""
 
     @Published var locations: [LocationOption] = [
         LocationOption(id: "6a76374ddefc0862f2f3b05a", name: "Crunch Fitness", label: "Crunch Fitness -- McKinney North", equipment_count: 25),
@@ -84,6 +22,10 @@ final class PlannerViewModel: ObservableObject {
     @Published var globalCadence: String = ""
 
     @Published var rows: [PlanRow] = []
+    @Published var modes: [PredictionModeOption] = [
+        PredictionModeOption(id: "default", label: "Default", description: "Standard ORM * factor(reps) per set.")
+    ]
+    @Published var defaultMode: String = "default"
     @Published var isLoading: Bool = false
     @Published var statusMessage: String = "Ready"
     @Published var errorMessage: String?
@@ -147,10 +89,24 @@ final class PlannerViewModel: ObservableObject {
         if !globalCadence.trimmingCharacters(in: .whitespaces).isEmpty {
             args.append(contentsOf: ["--cadence", globalCadence.trimmingCharacters(in: .whitespaces)])
         }
+        let trimmedRules = rulesPath.trimmingCharacters(in: .whitespaces)
+        if !trimmedRules.isEmpty {
+            args.append(contentsOf: ["--rules", trimmedRules])
+        }
+        let modeOverrides = rows
+            .filter { $0.mode != defaultMode }
+            .map { "\($0.exercise_id)=\($0.mode)" }
+        if !modeOverrides.isEmpty {
+            args.append(contentsOf: ["--mode-map", modeOverrides.joined(separator: ";")])
+        }
 
         do {
             let data = try await runPython(script: planScriptPath, args: args)
             let response = try JSONDecoder().decode(PlanResponse.self, from: data)
+            if !response.modes.isEmpty {
+                modes = response.modes
+            }
+            defaultMode = response.default_mode
             rows = response.rows
             statusMessage = "\(rows.count) exercises • Parquet \(response.parquet_rows) rows (max \(response.parquet_max_date))"
         } catch {
@@ -304,22 +260,25 @@ final class PlannerViewModel: ObservableObject {
 // MARK: - Views
 
 struct ContentView: View {
+    @Binding var activeSection: AppSection
     @StateObject private var vm = PlannerViewModel()
     @StateObject private var entryVM = WorkoutEntryViewModel()
     @State private var showSettings = false
-    private let codePresets = ["C1,D1,E1", "A1,B1", "C2,D2,E2", "A2,B2", "C3,D3,E3", "A3,B3"]
+
+    init(activeSection: Binding<AppSection> = .constant(.plan)) {
+        _activeSection = activeSection
+    }
 
     var body: some View {
-        TabView {
-            plannerTab
-                .tabItem {
-                    Label("Plan Workout", systemImage: "calendar.badge.plus")
-                }
-            WorkoutEntryView(vm: entryVM)
-                .tabItem {
-                    Label("Log Workout", systemImage: "square.and.pencil")
-                }
+        Group {
+            switch activeSection {
+            case .plan:
+                plannerTab
+            case .log:
+                WorkoutEntryView(vm: entryVM)
+            }
         }
+        .navigationTitle("MyFitness")
         .frame(minWidth: 960, minHeight: 620)
         .sheet(isPresented: $showSettings) { settingsSheet }
     }
@@ -386,12 +345,6 @@ struct ContentView: View {
             }
 
             HStack(spacing: 6) {
-                Text("Presets:").font(.caption).foregroundStyle(.secondary)
-                ForEach(codePresets, id: \.self) { preset in
-                    Button(preset) { vm.codesText = preset }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
                 Spacer()
                 Button("Refresh Locations") {
                     Task { await vm.loadLocations() }
@@ -473,6 +426,22 @@ struct ContentView: View {
                             }
 
                             VStack(alignment: .trailing, spacing: 4) {
+                                Picker("Mode", selection: $row.mode) {
+                                    ForEach(vm.modes) { mode in
+                                        Text(mode.label)
+                                            .help(mode.description)
+                                            .tag(mode.id)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .controlSize(.small)
+                                .frame(maxWidth: 230)
+                                .onChange(of: row.mode) { oldMode, newMode in
+                                    guard newMode != oldMode, !vm.isLoading else { return }
+                                    Task { await vm.loadProposal() }
+                                }
+
                                 HStack(spacing: 6) {
                                     Text("Cadence").font(.caption).foregroundStyle(.secondary)
                                     TextField("Cadence", text: $row.cadence)
@@ -532,6 +501,7 @@ struct ContentView: View {
     private var settingsSheet: some View {
         Form {
             TextField("MyFitness Repo Path", text: $vm.repoPath)
+            TextField("Prediction Rules YAML (optional)", text: $vm.rulesPath)
             SecureField("MONGO_URI (optional if set in env)", text: $vm.mongoURI)
             HStack {
                 Spacer()
